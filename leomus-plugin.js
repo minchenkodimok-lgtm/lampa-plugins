@@ -6,12 +6,47 @@
 
   var BASE = 'https://leomus.fun';
   var PROXIES = [
-    'https://api.cors.lol/?url=',        // основной рабочий
-    'https://api.allorigins.win/raw?url=', // резервный
-    'https://corsproxy.io/?url='         // последний шанс (может требовать ключ)
+    'https://api.cors.lol/?url=',
+    'https://api.allorigins.win/raw?url=',
+    'https://corsproxy.io/?url='
   ];
   var TIMEOUT = 15000;
   var cache = {};
+
+  // ================= НАСТРОЙКИ СЕЛЕКТОРОВ =================
+  // Порядок важен: плагин берёт первый селектор, который нашёл элементы.
+  // Если на вашей версии сайта карточки не находятся — добавьте свой селектор
+  // в начало массива (как найти — см. инструкцию выше).
+
+  var CARD_SELECTORS = [
+    '.video-preview',      // старый вариант
+    '.video-item',         // частый вариант
+    '.movie-item',
+    '.card',               // общий вариант
+    'article',             // семантический вариант
+    '.shortstory',         // иногда используется на таких сайтах
+    '.th-item'             // ещё один типичный класс
+  ];
+
+  var POSTER_SELECTORS = ['img']; // почти всегда постер — это img внутри карточки
+
+  var TITLE_SELECTORS = [
+    '[alt]',               // alt картинки
+    '.title',
+    '.name',
+    '.video-title',
+    'a[title]'
+  ];
+
+  var DURATION_SELECTORS = [
+    '.duration',
+    '.time',
+    '.video-duration',
+    '.length',
+    '.timer'
+  ];
+
+  // =======================================================
 
   // ---------- Сеть ----------
   function fetchTimeout(url, ms) {
@@ -32,12 +67,10 @@
     });
   }
 
-  // Пытаемся напрямую, потом через прокси по очереди
   function loadUrl(url, proxyIdx) {
     proxyIdx = proxyIdx === undefined ? -1 : proxyIdx;
 
-    var target;
-    var label;
+    var target, label;
     if (proxyIdx === -1) {
       target = url;
       label = 'direct';
@@ -68,23 +101,34 @@
       });
   }
 
-  // ---------- Парсинг ----------
+  // ---------- Парсинг: категории ----------
   function parseCategories(html) {
     var doc = new DOMParser().parseFromString(html, 'text/html');
     var out = [];
 
-    // Основной вариант: навигационное меню
-    doc.querySelectorAll('.navbar-nav a.nav-link, .navbar a.nav-link, nav a').forEach(function (a) {
-      var href = a.getAttribute('href');
-      var title = (a.textContent || '').trim();
-      if (!href || !title) return;
-      if (/^(https?:|javascript:|#|mailto:)/i.test(href)) return;
-      if (out.some(function (c) { return c.href === href; })) return;
-      out.push({ href: href, title: title });
-    });
+    // 1) Пытаемся найти навигационное меню по типичным контейнерам
+    var navSelectors = [
+      '.navbar-nav a.nav-link',
+      '.navbar a.nav-link',
+      'nav a',
+      '.menu a',
+      '.navigation a'
+    ];
 
-    // Фолбэк: известные разделы (если парсинг меню не дал результата)
+    for (var i = 0; i < navSelectors.length && !out.length; i++) {
+      doc.querySelectorAll(navSelectors[i]).forEach(function (a) {
+        var href = a.getAttribute('href');
+        var title = (a.textContent || '').trim();
+        if (!href || !title) return;
+        if (/^(https?:|javascript:|#|mailto:)/i.test(href)) return;
+        if (out.some(function (c) { return c.href === href; })) return;
+        out.push({ href: href, title: title });
+      });
+    }
+
+    // 2) Фолбэк: если меню не нашли — используем известные разделы
     if (!out.length) {
+      console.warn('[Leomus] navigation not found, using fallback categories');
       out = [
         { href: '/retro',  title: 'Ретро' },
         { href: '/mature', title: 'Зрелые' },
@@ -95,31 +139,75 @@
     return out;
   }
 
+  // ---------- Парсинг: видео в категории ----------
   function parseVideos(html) {
     var doc = new DOMParser().parseFromString(html, 'text/html');
     var out = [];
 
-    var cards = doc.querySelectorAll('.video-preview, .card, .video-item, article');
+    // Ищем карточки по массиву селекторов, пока не найдём непустой список
+    var cards = [];
+    for (var i = 0; i < CARD_SELECTORS.length; i++) {
+      cards = doc.querySelectorAll(CARD_SELECTORS[i]);
+      if (cards.length) {
+        console.log('[Leomus] cards found by selector:', CARD_SELECTORS[i], '->', cards.length);
+        break;
+      }
+    }
+
+    if (!cards.length) {
+      console.warn('[Leomus] no card elements found. Проверьте CARD_SELECTORS.');
+      return out;
+    }
+
     cards.forEach(function (card) {
+      // --- ссылка ---
       var a = card.querySelector('a[href]');
-      var img = card.querySelector('img');
-      if (!a || !img) return;
+      if (!a) return;
       var href = a.getAttribute('href');
+      if (!href || /^(https?:|javascript:|#|mailto:)/i.test(href)) return;
+
+      // --- постер ---
+      var img = null;
+      for (var p = 0; p < POSTER_SELECTORS.length; p++) {
+        img = card.querySelector(POSTER_SELECTORS[p]);
+        if (img) break;
+      }
+      if (!img) return;
       var poster = img.getAttribute('src') || img.getAttribute('data-src');
-      var title = img.getAttribute('alt') || a.getAttribute('title') || '';
-      var dur = card.querySelector('.duration, .time, .video-duration');
-      if (!href || !poster) return;
+      if (!poster) return;
+
+      // --- название ---
+      var title = '';
+      for (var t = 0; t < TITLE_SELECTORS.length; t++) {
+        var el = card.querySelector(TITLE_SELECTORS[t]);
+        if (el) {
+          title = el.getAttribute('alt') || el.getAttribute('title') || (el.textContent || '').trim();
+          if (title) break;
+        }
+      }
+
+      // --- длительность ---
+      var duration = '';
+      for (var d = 0; d < DURATION_SELECTORS.length; d++) {
+        var durEl = card.querySelector(DURATION_SELECTORS[d]);
+        if (durEl) {
+          duration = (durEl.textContent || '').trim();
+          break;
+        }
+      }
+
       out.push({
         href: href,
         poster: poster,
-        title: title.trim(),
-        duration: dur ? (dur.textContent || '').trim() : ''
+        title: title || 'Без названия',
+        duration: duration
       });
     });
 
     return out;
   }
 
+  // ---------- Извлечение ссылки на видео со страницы ----------
   function extractVideoUrl(html) {
     var doc = new DOMParser().parseFromString(html, 'text/html');
 
@@ -128,6 +216,7 @@
               || doc.querySelector('video[src]');
     if (source) return source.getAttribute('src') || source.getAttribute('data-src');
 
+    // JSON-LD
     var scripts = doc.querySelectorAll('script[type="application/ld+json"]');
     for (var i = 0; i < scripts.length; i++) {
       try {
@@ -136,19 +225,21 @@
       } catch (e) {}
     }
 
+    // Любой .mp4 в скриптах
     var mp4Scripts = doc.querySelectorAll('script');
     for (var k = 0; k < mp4Scripts.length; k++) {
       var m = mp4Scripts[k].textContent.match(/["'](https?:\/\/[^"']+\.mp4[^"']*)["']/);
       if (m) return m[1];
     }
+
     return null;
   }
 
-  // ---------- Компонент: категории ----------
+  // ================= КОМПОНЕНТЫ LAMPA =================
+
   function CategoriesComponent(object) {
     var scroll = new Lampa.Scroll({ mask: true, over: true });
     var self = this;
-    self.activity = {};
 
     self.create = function () {
       self.activity = Lampa.Activity.active();
@@ -192,7 +283,6 @@
     self.destroy = function () { scroll.destroy(); };
   }
 
-  // ---------- Компонент: видео в категории ----------
   function VideosComponent(object) {
     var scroll = new Lampa.Scroll({ mask: true, over: true });
     var self = this;
@@ -224,7 +314,7 @@
                 '<div style="flex:1;min-width:0;">' +
                   '<div style="font-size:1.05em;font-weight:500;margin-bottom:4px;' +
                   'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
-                    (v.title || 'Без названия') +
+                    v.title +
                   '</div>' +
                   '<div style="font-size:.85em;opacity:.6;">' + (v.duration || '') + '</div>' +
                 '</div>' +
@@ -277,11 +367,10 @@
       });
   }
 
-  // ---------- Регистрация компонентов ----------
+  // ---------- Регистрация ----------
   Lampa.Component.add('leomus_categories', CategoriesComponent);
   Lampa.Component.add('leomus_videos', VideosComponent);
 
-  // ---------- Пункт меню ----------
   function addMenu() {
     if ($('.menu .menu__list').find('[data-leomus]').length) return;
 
