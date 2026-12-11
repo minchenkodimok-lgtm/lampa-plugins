@@ -6,12 +6,12 @@
 
   var BASE = 'https://leomus.fun';
   var PROXIES = [
-    'https://api.allorigins.win/raw?url=',
-    'https://corsproxy.io/?url=',
-    'https://cors.eu.org/'
+    'https://api.cors.lol/?url=',        // основной рабочий
+    'https://api.allorigins.win/raw?url=', // резервный
+    'https://corsproxy.io/?url='         // последний шанс (может требовать ключ)
   ];
   var TIMEOUT = 15000;
-  var cache = {}; // href -> videoUrl
+  var cache = {};
 
   // ---------- Сеть ----------
   function fetchTimeout(url, ms) {
@@ -19,7 +19,7 @@
       var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       var t = setTimeout(function () {
         if (ctrl) ctrl.abort();
-        reject(new Error('timeout'));
+        reject(new Error('timeout ' + ms + 'ms'));
       }, ms);
       var opts = ctrl ? { signal: ctrl.signal } : {};
       fetch(url, opts).then(function (r) {
@@ -32,58 +32,102 @@
     });
   }
 
-  function fetchProxied(url, idx) {
-    idx = idx || 0;
-    if (idx >= PROXIES.length) return Promise.reject(new Error('all proxies failed'));
-    return fetchTimeout(PROXIES[idx] + encodeURIComponent(url), TIMEOUT)
+  // Пытаемся напрямую, потом через прокси по очереди
+  function loadUrl(url, proxyIdx) {
+    proxyIdx = proxyIdx === undefined ? -1 : proxyIdx;
+
+    var target;
+    var label;
+    if (proxyIdx === -1) {
+      target = url;
+      label = 'direct';
+    } else if (proxyIdx < PROXIES.length) {
+      target = PROXIES[proxyIdx] + encodeURIComponent(url);
+      label = 'proxy #' + proxyIdx;
+    } else {
+      return Promise.reject(new Error('all sources failed for ' + url));
+    }
+
+    console.log('[Leomus] loading via ' + label + ': ' + url);
+
+    return fetchTimeout(target, TIMEOUT)
       .then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
+        if (!r.ok) throw new Error('HTTP ' + r.status + ' via ' + label);
         return r.text();
       })
+      .then(function (text) {
+        if (!text || text.length < 100) {
+          throw new Error('empty response via ' + label);
+        }
+        console.log('[Leomus] OK via ' + label + ' (' + text.length + ' bytes)');
+        return text;
+      })
       .catch(function (e) {
-        console.warn('[Leomus] proxy #' + idx + ' failed:', e.message);
-        return fetchProxied(url, idx + 1);
+        console.warn('[Leomus] ' + label + ' failed: ' + e.message);
+        return loadUrl(url, proxyIdx + 1);
       });
   }
 
   // ---------- Парсинг ----------
   function parseCategories(html) {
     var doc = new DOMParser().parseFromString(html, 'text/html');
-    var links = doc.querySelectorAll('.navbar-nav a.nav-link');
     var out = [];
-    links.forEach(function (a) {
+
+    // Основной вариант: навигационное меню
+    doc.querySelectorAll('.navbar-nav a.nav-link, .navbar a.nav-link, nav a').forEach(function (a) {
       var href = a.getAttribute('href');
       var title = (a.textContent || '').trim();
-      if (href && title) out.push({ href: href, title: title });
+      if (!href || !title) return;
+      if (/^(https?:|javascript:|#|mailto:)/i.test(href)) return;
+      if (out.some(function (c) { return c.href === href; })) return;
+      out.push({ href: href, title: title });
     });
+
+    // Фолбэк: известные разделы (если парсинг меню не дал результата)
+    if (!out.length) {
+      out = [
+        { href: '/retro',  title: 'Ретро' },
+        { href: '/mature', title: 'Зрелые' },
+        { href: '/lesbi',  title: 'Лесби' }
+      ];
+    }
+
     return out;
   }
 
   function parseVideos(html) {
     var doc = new DOMParser().parseFromString(html, 'text/html');
-    var cards = doc.querySelectorAll('.video-preview');
     var out = [];
+
+    var cards = doc.querySelectorAll('.video-preview, .card, .video-item, article');
     cards.forEach(function (card) {
       var a = card.querySelector('a[href]');
       var img = card.querySelector('img');
-      var dur = card.querySelector('.duration');
       if (!a || !img) return;
       var href = a.getAttribute('href');
-      var poster = img.getAttribute('src');
-      var title = img.getAttribute('alt') || '';
-      var duration = dur ? (dur.textContent || '').trim() : '';
-      if (href && poster) out.push({ href: href, poster: poster, title: title, duration: duration });
+      var poster = img.getAttribute('src') || img.getAttribute('data-src');
+      var title = img.getAttribute('alt') || a.getAttribute('title') || '';
+      var dur = card.querySelector('.duration, .time, .video-duration');
+      if (!href || !poster) return;
+      out.push({
+        href: href,
+        poster: poster,
+        title: title.trim(),
+        duration: dur ? (dur.textContent || '').trim() : ''
+      });
     });
+
     return out;
   }
 
   function extractVideoUrl(html) {
     var doc = new DOMParser().parseFromString(html, 'text/html');
+
     var source = doc.querySelector('video source[itemprop="url"]')
               || doc.querySelector('video source[src]')
               || doc.querySelector('video[src]');
     if (source) return source.getAttribute('src') || source.getAttribute('data-src');
-    // fallback: JSON-LD
+
     var scripts = doc.querySelectorAll('script[type="application/ld+json"]');
     for (var i = 0; i < scripts.length; i++) {
       try {
@@ -91,25 +135,36 @@
         if (data && data.contentUrl) return data.contentUrl;
       } catch (e) {}
     }
+
+    var mp4Scripts = doc.querySelectorAll('script');
+    for (var k = 0; k < mp4Scripts.length; k++) {
+      var m = mp4Scripts[k].textContent.match(/["'](https?:\/\/[^"']+\.mp4[^"']*)["']/);
+      if (m) return m[1];
+    }
     return null;
   }
 
   // ---------- Компонент: категории ----------
   function CategoriesComponent(object) {
     var scroll = new Lampa.Scroll({ mask: true, over: true });
-    var loaded = false;
+    var self = this;
+    self.activity = {};
 
-    this.create = function () {
-      if (loaded) return;
-      loaded = true;
-      this.activity.loader(true);
+    self.create = function () {
+      self.activity = Lampa.Activity.active();
+      self.activity.loader(true);
 
-      fetchProxied(BASE + '/')
+      loadUrl(BASE + '/')
         .then(function (html) {
           var cats = parseCategories(html);
+          console.log('[Leomus] categories found:', cats.length);
+
+          if (!cats.length) throw new Error('categories list is empty');
+
           cats.forEach(function (cat) {
             var el = $(
-              '<div class="selector" style="padding:16px 20px;border-bottom:1px solid rgba(255,255,255,.08);font-size:1.1em;">' +
+              '<div class="selector" style="padding:16px 20px;' +
+              'border-bottom:1px solid rgba(255,255,255,.08);font-size:1.1em;">' +
                 cat.title +
               '</div>'
             );
@@ -123,45 +178,55 @@
             });
             scroll.append(el);
           });
-          this.activity.loader(false);
-        }.bind(this))
+
+          self.activity.loader(false);
+        })
         .catch(function (e) {
           console.error('[Leomus] categories error:', e);
-          Lampa.Noty.show('Не удалось загрузить категории Leomus');
-          this.activity.loader(false);
-        }.bind(this));
+          Lampa.Noty.show('Leomus: не удалось загрузить категории (' + e.message + ')');
+          self.activity.loader(false);
+        });
     };
 
-    this.render = function () {
-      return scroll.render();
-    };
-
-    this.destroy = function () {
-      scroll.destroy();
-    };
+    self.render = function () { return scroll.render(); };
+    self.destroy = function () { scroll.destroy(); };
   }
 
   // ---------- Компонент: видео в категории ----------
   function VideosComponent(object) {
     var scroll = new Lampa.Scroll({ mask: true, over: true });
-    var loaded = false;
+    var self = this;
 
-    this.create = function () {
-      if (loaded) return;
-      loaded = true;
-      this.activity.loader(true);
+    self.create = function () {
+      self.activity = Lampa.Activity.active();
+      self.activity.loader(true);
 
-      var url = BASE + '/' + (object.url || '');
-      fetchProxied(url)
+      var url = object.url.charAt(0) === '/'
+        ? BASE + object.url
+        : BASE + '/' + object.url;
+
+      loadUrl(url)
         .then(function (html) {
           var videos = parseVideos(html);
+          console.log('[Leomus] videos found:', videos.length);
+
+          if (!videos.length) {
+            Lampa.Noty.show('Leomus: в этой категории не найдено видео');
+          }
+
           videos.forEach(function (v) {
             var card = $(
-              '<div class="selector" style="display:flex;gap:16px;padding:12px 20px;border-bottom:1px solid rgba(255,255,255,.06);align-items:center;">' +
-                '<img src="' + v.poster + '" style="width:160px;height:90px;object-fit:cover;border-radius:8px;flex-shrink:0;" />' +
+              '<div class="selector" style="display:flex;gap:16px;padding:12px 20px;' +
+              'border-bottom:1px solid rgba(255,255,255,.06);align-items:center;">' +
+                '<img src="' + v.poster + '" ' +
+                     'style="width:160px;height:90px;object-fit:cover;' +
+                     'border-radius:8px;flex-shrink:0;" />' +
                 '<div style="flex:1;min-width:0;">' +
-                  '<div style="font-size:1.05em;font-weight:500;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + v.title + '</div>' +
-                  '<div style="font-size:.85em;opacity:.6;">' + v.duration + '</div>' +
+                  '<div style="font-size:1.05em;font-weight:500;margin-bottom:4px;' +
+                  'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+                    (v.title || 'Без названия') +
+                  '</div>' +
+                  '<div style="font-size:.85em;opacity:.6;">' + (v.duration || '') + '</div>' +
                 '</div>' +
               '</div>'
             );
@@ -172,22 +237,18 @@
 
             scroll.append(card);
           });
-          this.activity.loader(false);
-        }.bind(this))
+
+          self.activity.loader(false);
+        })
         .catch(function (e) {
           console.error('[Leomus] videos error:', e);
-          Lampa.Noty.show('Не удалось загрузить видео');
-          this.activity.loader(false);
-        }.bind(this));
+          Lampa.Noty.show('Leomus: не удалось загрузить видео (' + e.message + ')');
+          self.activity.loader(false);
+        });
     };
 
-    this.render = function () {
-      return scroll.render();
-    };
-
-    this.destroy = function () {
-      scroll.destroy();
-    };
+    self.render = function () { return scroll.render(); };
+    self.destroy = function () { scroll.destroy(); };
   }
 
   // ---------- Воспроизведение ----------
@@ -198,21 +259,21 @@
     }
 
     Lampa.Noty.show('Загружаем видео…');
-    var pageUrl = BASE + '/' + href;
+    var pageUrl = href.charAt(0) === '/' ? BASE + href : BASE + '/' + href;
 
-    fetchProxied(pageUrl)
+    loadUrl(pageUrl)
       .then(function (html) {
         var mp4 = extractVideoUrl(html);
         if (mp4) {
           cache[href] = mp4;
           Lampa.Player.play({ url: mp4, title: title });
         } else {
-          Lampa.Noty.show('Не удалось найти ссылку на видео');
+          Lampa.Noty.show('Leomus: ссылка на видео не найдена');
         }
       })
       .catch(function (e) {
         console.error('[Leomus] play error:', e);
-        Lampa.Noty.show('Ошибка при загрузке видео');
+        Lampa.Noty.show('Leomus: ошибка загрузки видео');
       });
   }
 
@@ -222,7 +283,14 @@
 
   // ---------- Пункт меню ----------
   function addMenu() {
-    var btn = $('<li class="menu__item selector"><div class="menu__text">Leomus Fun</div></li>');
+    if ($('.menu .menu__list').find('[data-leomus]').length) return;
+
+    var btn = $(
+      '<li class="menu__item selector" data-leomus="1">' +
+        '<div class="menu__text">Leomus Fun</div>' +
+      '</li>'
+    );
+
     btn.on('hover:enter', function () {
       Lampa.Activity.push({
         title: 'Leomus Fun',
@@ -230,6 +298,7 @@
         page: 1
       });
     });
+
     $('.menu .menu__list').eq(0).append(btn);
   }
 
